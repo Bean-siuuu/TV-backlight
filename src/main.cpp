@@ -47,6 +47,19 @@ constexpr LedLayoutConfig defaultV = {
 constexpr uint32_t totalCount = 2u * (defaultV.sideCount + defaultV.horizontalCount);
 static_assert(totalCount > 0 && totalCount <= MaxLEDS, "Configure between 1 and 300 LEDs");
 
+constexpr bool stripClockwise = defaultV.direction == StripDirection::clockwise;
+
+StartEdge edgeAtOffset(int offset) {
+    const int start = static_cast<int>(defaultV.startEdge);
+    const int step = stripClockwise ? 1 : -1;
+    return static_cast<StartEdge>((start + 4 + step * offset) % 4);
+}
+
+uint16_t edgeLedCount(StartEdge edge) {
+    return (edge == StartEdge::top || edge == StartEdge::bottom)
+        ? defaultV.horizontalCount : defaultV.sideCount;
+}
+
 constexpr int EDGE_SAMPLES = 2;
 constexpr int INWARD_SAMPLES = 4;
 
@@ -140,15 +153,26 @@ struct PictureBounds {
     int bottom;
 };
 
+struct BarCrop {
+    int nearSide;
+    int farSide;
+};
+
 struct BlackBars {
-    int crop = 0;
-    int candidate = 0;
+    BarCrop current = {0, 0};
+    BarCrop target = {0, 0};
+    BarCrop candidate = {0, 0};
+    BarCrop candidateSum = {0, 0};
     uint8_t consecutiveFrames = 0;
 };
 
 constexpr int BAR_DARK_LEVEL = 24;
 constexpr int BAR_MAX_FRACTION = 4;
 constexpr int BAR_MIN_THICKNESS = 2;
+constexpr int BAR_MAX_SIDE_DIFFERENCE = 4;
+constexpr int BAR_FRAME_TOLERANCE = 2;
+constexpr int BAR_CROP_DEADBAND = 1;
+constexpr int BAR_EXPAND_STEP = 2;
 constexpr uint8_t BAR_CONFIRM_FRAMES = 5;
 
 BlackBars horizontalBars;
@@ -303,6 +327,68 @@ void initLedStrip() {
 	ESP_LOGI(TAG, "Number of LEDs: %d", totalCount);
 	ESP_LOGI(TAG, "Brightness: %d", BRIGHTNESS);
 }
+
+void runLedSelfTest() {
+    constexpr uint8_t testBrightness = 16;
+    constexpr unsigned long stepMs = 30;
+    const CRGB colors[] = {CRGB::Red, CRGB::Green, CRGB::Blue};
+    const char* const colorNames[] = {"red", "green", "blue"};
+    const char* const edgeNames[] = {"top", "right", "bottom", "left"};
+    const uint16_t testCount = totalCount < 4 ? totalCount : 4;
+    const uint8_t savedBrightness = FastLED.getBrightness();
+    FastLED.setBrightness(testBrightness);
+    FastLED.clear(true);
+
+    Serial.println("LED self-test 1/3: RGB color order");
+    for (int i = 0; i < 3; i++) {
+        Serial.println(colorNames[i]);
+        fill_solid(leds, testCount, colors[i]);
+        FastLED.show();
+        delay(600);
+    }
+
+    Serial.println("LED self-test 2/3: configured edge segments");
+    uint16_t firstLed = 0;
+    for (int offset = 0; offset < 4; offset++) {
+        const StartEdge edge = edgeAtOffset(offset);
+        const uint16_t count = edgeLedCount(edge);
+        if (count == 0) {
+            continue;
+        }
+        FastLED.clear(true);
+        delay(120);
+        Serial.printf("%s: LEDs %u-%u\n", edgeNames[static_cast<int>(edge)],
+            static_cast<unsigned>(firstLed), static_cast<unsigned>(firstLed + count - 1));
+        fill_solid(leds + firstLed, count, CRGB::White);
+        FastLED.show();
+        delay(700);
+        firstLed += count;
+    }
+
+    Serial.println("LED self-test 3/3: one LED at a time from LED 0");
+    FastLED.clear(true);
+    for (uint16_t i = 0; i < totalCount; i++) {
+        leds[i] = CRGB::Red;
+        FastLED.show();
+        delay(i == 0 ? 700 : stepMs);
+        leds[i] = CRGB::Black;
+    }
+
+    FastLED.clear(true);
+    fill_solid(previousLeds, totalCount, CRGB::Black);
+    FastLED.setBrightness(savedBrightness);
+    horizontalBars.consecutiveFrames = 0;
+    verticalBars.consecutiveFrames = 0;
+    Serial.println("LED self-test complete. Returning to normal operation.");
+}
+
+void handleSerialCommand() {
+    const int command = Serial.read();
+    if (command == 't' || command == 'T') {
+        runLedSelfTest();
+    }
+}
+
 bool copyFrameToBuffer(const camera_fb_t* frame) {
     if (!isValidFrame(frame) || writeBuffer == nullptr) {
         return false;
@@ -365,51 +451,85 @@ bool isDarkLine(bool horizontal, int position) {
     return darkPixels * 100 >= samples * 95;
 }
 
-int detectBarCrop(bool horizontal) {
+int detectBarDepth(bool horizontal, bool farSide) {
     const int length = horizontal ? IMG_HEIGHT : IMG_WIDTH;
     const int maxCrop = length / BAR_MAX_FRACTION;
 
     for (int depth = 0; depth <= maxCrop; depth++) {
-        const bool firstDark = isDarkLine(horizontal, depth);
-        const bool lastDark = isDarkLine(horizontal, length - 1 - depth);
-        if (firstDark && lastDark) {
+        const int position = farSide ? length - 1 - depth : depth;
+        if (isDarkLine(horizontal, position)) {
             continue;
         }
-        if (depth == 0) {
+        if (depth < BAR_MIN_THICKNESS) {
             return 0;
         }
-        if (firstDark || lastDark) {
-            return -1; // A bar pair must end together.
-        }
-        return depth >= BAR_MIN_THICKNESS ? depth : 0;
+        // A single brighter line inside a dark area is weak evidence of a boundary.
+        const int innerLine = position + (farSide ? -1 : 1);
+        return isDarkLine(horizontal, innerLine) ? -1 : depth;
     }
-    // A dark scene or an over-wide crop provides no reliable picture boundary.
     return -1;
 }
 
-void updateBarCrop(BlackBars& bars, int candidate, const char* axis) {
-    if (candidate < 0 || candidate == bars.crop) {
+bool detectBarCrop(bool horizontal, BarCrop& crop) {
+    crop = {detectBarDepth(horizontal, false), detectBarDepth(horizontal, true)};
+    if (crop.nearSide < 0 || crop.farSide < 0) {
+        return false;
+    }
+    if (crop.nearSide == 0 || crop.farSide == 0) {
+        return crop.nearSide == crop.farSide;
+    }
+    return abs(crop.nearSide - crop.farSide) <= BAR_MAX_SIDE_DIFFERENCE;
+}
+
+bool similarBarCrops(const BarCrop& first, const BarCrop& second, int tolerance) {
+    return (first.nearSide == 0) == (second.nearSide == 0)
+        && abs(first.nearSide - second.nearSide) <= tolerance
+        && abs(first.farSide - second.farSide) <= tolerance;
+}
+
+int advanceBarCrop(int current, int target) {
+    // Skip confirmed dark bands immediately and ease back out as they disappear.
+    return current - target > BAR_EXPAND_STEP ? current - BAR_EXPAND_STEP : target;
+}
+
+void updateBarCrop(BlackBars& bars, bool horizontal) {
+    BarCrop detected;
+    if (!detectBarCrop(horizontal, detected)) {
         bars.consecutiveFrames = 0;
         return;
     }
-    if (candidate != bars.candidate) {
-        bars.candidate = candidate;
+    if (similarBarCrops(detected, bars.target, BAR_CROP_DEADBAND)) {
         bars.consecutiveFrames = 0;
+    } else {
+        if (bars.consecutiveFrames == 0 || !similarBarCrops(detected, bars.candidate, BAR_FRAME_TOLERANCE)) {
+            bars.candidate = detected;
+            bars.candidateSum = {0, 0};
+            bars.consecutiveFrames = 0;
+        }
+        bars.candidateSum.nearSide += detected.nearSide;
+        bars.candidateSum.farSide += detected.farSide;
+        if (++bars.consecutiveFrames == BAR_CONFIRM_FRAMES) {
+            bars.target = {
+                (bars.candidateSum.nearSide + BAR_CONFIRM_FRAMES / 2) / BAR_CONFIRM_FRAMES,
+                (bars.candidateSum.farSide + BAR_CONFIRM_FRAMES / 2) / BAR_CONFIRM_FRAMES
+            };
+            bars.consecutiveFrames = 0;
+            ESP_LOGI(TAG, "%s black bar crop: %d, %d pixels",
+                horizontal ? "Horizontal" : "Vertical", bars.target.nearSide, bars.target.farSide);
+        }
     }
-    if (++bars.consecutiveFrames == BAR_CONFIRM_FRAMES) {
-        bars.crop = candidate;
-        ESP_LOGI(TAG, "%s black bar crop: %d pixels per side", axis, bars.crop);
-    }
+    bars.current.nearSide = advanceBarCrop(bars.current.nearSide, bars.target.nearSide);
+    bars.current.farSide = advanceBarCrop(bars.current.farSide, bars.target.farSide);
 }
 
 PictureBounds blackBarDetection() {
-    updateBarCrop(horizontalBars, detectBarCrop(true), "Horizontal");
-    updateBarCrop(verticalBars, detectBarCrop(false), "Vertical");
+    updateBarCrop(horizontalBars, true);
+    updateBarCrop(verticalBars, false);
     return {
-        verticalBars.crop,
-        horizontalBars.crop,
-        IMG_WIDTH - 1 - verticalBars.crop,
-        IMG_HEIGHT - 1 - horizontalBars.crop
+        verticalBars.current.nearSide,
+        horizontalBars.current.nearSide,
+        IMG_WIDTH - 1 - verticalBars.current.farSide,
+        IMG_HEIGHT - 1 - horizontalBars.current.farSide
     };
 }
 
@@ -468,13 +588,12 @@ CRGB sampleAverageColor(const PictureBounds& picture, StartEdge edge, int center
     return CRGB(rSum / samples, gSum / samples, bSum / samples);
 }
 
-void calculateEdgeColors(const PictureBounds& picture, StartEdge edge, uint16_t firstLed, bool clockwise) {
+void calculateEdgeColors(const PictureBounds& picture, StartEdge edge, uint16_t firstLed, uint16_t count) {
     const bool horizontal = edge == StartEdge::top || edge == StartEdge::bottom;
-    const uint16_t count = horizontal ? defaultV.horizontalCount : defaultV.sideCount;
     const int length = horizontal ? picture.right - picture.left + 1 : picture.bottom - picture.top + 1;
     // Increasing image coordinates follow clockwise strip order on the top and right.
     const bool increasingWithClockwise = edge == StartEdge::top || edge == StartEdge::right;
-    const bool reverse = clockwise != increasingWithClockwise;
+    const bool reverse = stripClockwise != increasingWithClockwise;
 
     for (uint16_t i = 0; i < count; i++) {
         const uint16_t ledIndex = firstLed + (reverse ? count - 1 - i : i);
@@ -505,16 +624,13 @@ void smoothTransition(){
 }
 void calculateLEDColors() {
     const PictureBounds picture = blackBarDetection();
-    const bool clockwise = defaultV.direction == StripDirection::clockwise;
-    const int step = clockwise ? 1 : -1;
-    const int start = static_cast<int>(defaultV.startEdge);
     uint16_t firstLed = 0;
 
     for (int offset = 0; offset < 4; offset++) {
-        const auto edge = static_cast<StartEdge>((start + 4 + step * offset) % 4);
-        calculateEdgeColors(picture, edge, firstLed, clockwise);
-        const bool horizontal = edge == StartEdge::top || edge == StartEdge::bottom;
-        firstLed += horizontal ? defaultV.horizontalCount : defaultV.sideCount;
+        const StartEdge edge = edgeAtOffset(offset);
+        const uint16_t count = edgeLedCount(edge);
+        calculateEdgeColors(picture, edge, firstLed, count);
+        firstLed += count;
     }
 
     gammaCorrection();
@@ -522,11 +638,14 @@ void calculateLEDColors() {
 }
 
 void setup(){
+	Serial.begin(115200);
 	delay(1000);
 
 	esp_log_level_set(TAG, ESP_LOG_INFO);
 	ESP_LOGI(TAG, "System starting...");
 	initLedStrip();
+	Serial.println("Send t over serial to run the LED self-test.");
+	handleSerialCommand();
 
 	while (frameMutex == nullptr)
 	{
@@ -550,6 +669,7 @@ void setup(){
 	{
 		ESP_LOGE(TAG, "initCamera failed. Retrying...");
 		esp_camera_deinit();
+		handleSerialCommand();
 		delay(2000);
 	}
 	ESP_LOGI(TAG, "Camera initialized successfully.");
@@ -570,6 +690,7 @@ void setup(){
 }
 
 void loop() {
+    handleSerialCommand();
     bool processedFrame = false;
     if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
         if (newFrameReady) {
