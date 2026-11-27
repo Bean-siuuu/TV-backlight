@@ -16,41 +16,39 @@
 // LED strip settings
 #define LED_PIN 14 // no #CS(GPIO14) required
 
-constexpr uint16_t MaxLEDS = 300; // which is 5m of LED strips at most
+constexpr uint16_t MaxLEDS = 300;
+
+// Clockwise order as viewed from the front of the screen.
 enum class StartEdge : uint8_t {
-	top,
-	bottom,
-	right,
-	left
-}; // to choose the starting edge
-enum class StripDirection : uint8_t{
-	clockwise,
-	counterclockwise
-}; // installed direction of the strip
+    top,
+    right,
+    bottom,
+    left
+};
+
+enum class StripDirection : uint8_t {
+    clockwise,
+    counterclockwise
+};
+
 struct LedLayoutConfig {
     uint16_t sideCount;
     uint16_t horizontalCount;
     StartEdge startEdge;
     StripDirection direction;
 };
-LedLayoutConfig defaultV = {
+
+constexpr LedLayoutConfig defaultV = {
     45,
     84,
     StartEdge::right,
     StripDirection::counterclockwise
-}; // default layout of the LED strip, changeable
-uint16_t totalCount = (defaultV.sideCount + defaultV.horizontalCount) * 2;
-#define RIGHT_START 0
-#define TOP_START (RIGHT_START + defaultV.sideCount)
-#define LEFT_START (TOP_START + defaultV.horizontalCount)
-#define BOTTOM_START (LEFT_START + defaultV.sideCount) // Right to top to left to bottom
-uint16_t rightStart = 0;
-uint16_t topStart = 0;
-uint16_t leftStart = 0;
-uint16_t bottomStart = 0;
+};
+constexpr uint32_t totalCount = 2u * (defaultV.sideCount + defaultV.horizontalCount);
+static_assert(totalCount > 0 && totalCount <= MaxLEDS, "Configure between 1 and 300 LEDs");
 
-#define EDGE_SAMPLES 2
-#define INWARD_SAMPLES 4 // 8 pixels for each LED
+constexpr int EDGE_SAMPLES = 2;
+constexpr int INWARD_SAMPLES = 4;
 
 #define CHIPSET WS2812B
 #define COLOR_ORDER GRB
@@ -74,7 +72,7 @@ uint16_t *bufferB = nullptr;
 uint16_t *writeBuffer = nullptr;
 uint16_t *readBuffer = nullptr;
 
-volatile bool newFrameReady = false;
+bool newFrameReady = false;
 
 SemaphoreHandle_t frameMutex = nullptr;
 
@@ -135,39 +133,46 @@ static camera_config_t camera_config = {
     
 };
 
-//------------------------------------------------------
-// put function declarations here:
-bool initFrameBuffers();
-bool initCamera();
-void initLedStrip();
-void calculateEdgeDirection();
+struct PictureBounds {
+    int left;
+    int top;
+    int right;
+    int bottom;
+};
 
-void cameraTask(void *pvParameters);
-void copyFrameToBuffer(camera_fb_t *fb);
-void swapFrameBuffers(); // read and write
+struct BlackBars {
+    int crop = 0;
+    int candidate = 0;
+    uint8_t consecutiveFrames = 0;
+};
 
-void calculateLEDColors();
-void calculateRight();
-void calculateTop();
-void calculateLeft();
-void calculateBottom();
-void blackBarDetection();
-void whiteBalance();
-int mapLedToPixel(uint16_t ledIndex, uint16_t ledCount, uint16_t pixelLength);
-CRGB sampleAverageColor(
-    int baseX,
-    int baseY,
-    int inwardDx,
-    int inwardDy,
-    int tangentDx,
-    int tangentDy
-);
-CRGB rgb565ToCRGB(uint16_t pixel);
+constexpr int BAR_DARK_LEVEL = 24;
+constexpr int BAR_MAX_FRACTION = 4;
+constexpr int BAR_MIN_THICKNESS = 2;
+constexpr uint8_t BAR_CONFIRM_FRAMES = 5;
 
-void gammaCorrection();
-void smoothTransition();
+BlackBars horizontalBars;
+BlackBars verticalBars;
 
-//---------------------------------------------------------------------------------
+bool isValidFrame(const camera_fb_t* frame) {
+    return frame != nullptr && frame->buf != nullptr
+        && frame->width == IMG_WIDTH && frame->height == IMG_HEIGHT
+        && frame->format == PIXFORMAT_RGB565 && frame->len == FRAME_BYTES;
+}
+
+void whiteBalance(sensor_t* sensor) {
+    // Use the camera's AWB so the RGB565 stream already carries the correction.
+    if (sensor->set_whitebal == nullptr || sensor->set_awb_gain == nullptr
+        || sensor->set_wb_mode == nullptr
+        || sensor->set_whitebal(sensor, 1) != 0
+        || sensor->set_awb_gain(sensor, 1) != 0
+        || sensor->set_wb_mode(sensor, 0) != 0) {
+        ESP_LOGW(TAG, "Could not configure automatic white balance on this sensor.");
+        return;
+    }
+    ESP_LOGI(TAG, "Automatic white balance enabled.");
+}
+
 bool initFrameBuffers() {
 	if (psramFound())
 	{
@@ -232,6 +237,7 @@ bool initFrameBuffers() {
 }
 bool initCamera() {
 	ESP_LOGI(TAG, "Initializing camera...");
+	camera_config.fb_location = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
 	esp_err_t err = esp_camera_init(&camera_config);
 
 	if (err != ESP_OK)
@@ -254,13 +260,18 @@ bool initCamera() {
 	sensor->set_brightness(sensor, 0);
 	sensor->set_contrast(sensor, 0);
 	sensor->set_saturation(sensor, 0);
+	whiteBalance(sensor);
 
 	// Test whether the camera can capture one frame.
 	camera_fb_t* testFrame = esp_camera_fb_get();
 
-	if (testFrame == nullptr)
+	if (!isValidFrame(testFrame))
 	{
-		ESP_LOGE(TAG, "Camera test capture failed.");
+		if (testFrame != nullptr)
+		{
+			esp_camera_fb_return(testFrame);
+		}
+		ESP_LOGE(TAG, "Camera test did not return a complete %dx%d RGB565 frame.", IMG_WIDTH, IMG_HEIGHT);
 		return false;
 	}
 
@@ -280,11 +291,11 @@ void initLedStrip() {
 
 	FastLED.addLeds<CHIPSET, LED_PIN, COLOR_ORDER>(
 		leds,
-		MaxLEDS
+		totalCount
 	);
 	FastLED.setBrightness(BRIGHTNESS);
 	FastLED.clear();
-	fill_solid(previousLeds, MaxLEDS, CRGB::Black); // Start from black to the first frame captured
+	fill_solid(previousLeds, totalCount, CRGB::Black); // Start from black to the first frame captured
 	FastLED.show();
 
 	ESP_LOGI(TAG, "LED strip initialized.");
@@ -292,326 +303,186 @@ void initLedStrip() {
 	ESP_LOGI(TAG, "Number of LEDs: %d", totalCount);
 	ESP_LOGI(TAG, "Brightness: %d", BRIGHTNESS);
 }
-void calculateEdgeDirection()
-{
-	if (defaultV.direction == StripDirection::counterclockwise){
-		switch (defaultV.startEdge){
-        case StartEdge::right:
-            rightStart = 0;
-            topStart = rightStart + defaultV.sideCount;
-            leftStart = topStart + defaultV.horizontalCount;
-            bottomStart = leftStart + defaultV.sideCount;
-            break;
-
-        case StartEdge::top:
-            topStart = 0;
-            leftStart = topStart + defaultV.horizontalCount;
-            bottomStart = leftStart + defaultV.sideCount;
-            rightStart = bottomStart + defaultV.horizontalCount;
-            break;
-
-        case StartEdge::left:
-            leftStart = 0;
-            bottomStart = leftStart + defaultV.sideCount;
-            rightStart = bottomStart + defaultV.horizontalCount;
-            topStart = rightStart + defaultV.sideCount;
-            break;
-
-        case StartEdge::bottom:
-            bottomStart = 0;
-            rightStart = bottomStart + defaultV.horizontalCount;
-            topStart = rightStart + defaultV.sideCount;
-            leftStart = topStart + defaultV.horizontalCount;
-            break;
-        }
-	}
-	else{
-		switch (defaultV.startEdge){
-        case StartEdge::right:
-            rightStart = 0;
-            bottomStart = rightStart + defaultV.sideCount;
-            leftStart = bottomStart + defaultV.horizontalCount;
-            topStart = leftStart + defaultV.sideCount;
-            break;
-
-        case StartEdge::top:
-            topStart = 0;
-            rightStart = topStart + defaultV.horizontalCount;
-            bottomStart = rightStart + defaultV.sideCount;
-            leftStart = bottomStart + defaultV.horizontalCount;
-            break;
-
-        case StartEdge::left:
-            leftStart = 0;
-            topStart = leftStart + defaultV.sideCount;
-            rightStart = topStart + defaultV.horizontalCount;
-            bottomStart = rightStart + defaultV.sideCount;
-            break;
-
-        case StartEdge::bottom:
-            bottomStart = 0;
-            leftStart = bottomStart + defaultV.horizontalCount;
-            topStart = leftStart + defaultV.sideCount;
-            rightStart = topStart + defaultV.horizontalCount;
-            break;
-        }
-
-	}
-}
-
-void cameraTask(void* parameter){
-	ESP_LOGI(TAG, "Camera task started on Core %d", xPortGetCoreID());
-
-	while (1)
-	{
-		camera_fb_t* pic = esp_camera_fb_get();
-
-		if (pic == nullptr)
-		{
-			ESP_LOGE(TAG, "Failed to capture camera frame.");
-			vTaskDelay(pdMS_TO_TICKS(10));
-			continue;
-		}
-
-		copyFrameToBuffer(pic);
-		esp_camera_fb_return(pic);
-		swapFrameBuffers();
-		vTaskDelay(1);
-	}
-}
-void copyFrameToBuffer(camera_fb_t* frame){
-	if (frame == nullptr)
-	{
-		ESP_LOGE(TAG, "copyFrameToBuffer received nullptr frame.");
-		return;
-	}
-	if (writeBuffer == nullptr)
-	{
-		ESP_LOGE(TAG, "writeBuffer is nullptr.");
-		return;
-	}
-	if (frame->len < FRAME_BYTES) //Check if the frame is complete
-	{
-		ESP_LOGE
-    (
-      TAG,"Frame length error. frame->len=%u, expected=%u",
-      (unsigned int)frame->len,
-      (unsigned int)FRAME_BYTES
-    );
-		return;
-	}
-
-	for (uint32_t i = 0; i < FRAME_PIXELS; i++)
-	{
-		uint32_t byteIndex = i * 2;
-		writeBuffer[i] = ((uint16_t)frame->buf[byteIndex] << 8) | ((uint16_t)frame->buf[byteIndex + 1]);
-	}
-}
-void swapFrameBuffers(){
-	if (frameMutex == nullptr)
-	{
-		ESP_LOGE(TAG, "frameMutex is nullptr.");
-		return;
-	}
-
-	if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE)
-	{
-    //change address
-		uint16_t* temp = readBuffer;
-		readBuffer = writeBuffer;
-		writeBuffer = temp;
-		newFrameReady = true;
-		xSemaphoreGive(frameMutex);
-	}
-}
-
-void calculateLEDColors(){
-	if (readBuffer == nullptr)
-	{
-		ESP_LOGE(TAG, "readBuffer is nullptr. Cannot calculate LED colors.");
-		return;
-	}
-
-	calculateRight();
-	calculateTop();
-	calculateLeft();
-	calculateBottom();
-
-	gammaCorrection();
-	smoothTransition();
-}
-int mapLedToPixel(uint16_t ledIndex, uint16_t totCount, uint16_t pixelLength) {
-    if (totalCount == 0 || pixelLength == 0)
-    {
-        return 0;
+bool copyFrameToBuffer(const camera_fb_t* frame) {
+    if (!isValidFrame(frame) || writeBuffer == nullptr) {
+        return false;
     }
 
-    // If there is only one LED on this edge, place its sampling point at the center of the image edge.
-    if (totalCount == 1)
-    {
-        return (pixelLength - 1) / 2;
+    for (uint32_t i = 0; i < FRAME_PIXELS; i++) {
+        const uint32_t byteIndex = i * 2;
+        writeBuffer[i] = (static_cast<uint16_t>(frame->buf[byteIndex]) << 8)
+            | frame->buf[byteIndex + 1];
+    }
+    return true;
+}
+
+void swapFrameBuffers() {
+    if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+        uint16_t* previousReadBuffer = readBuffer;
+        readBuffer = writeBuffer;
+        writeBuffer = previousReadBuffer;
+        newFrameReady = true;
+        xSemaphoreGive(frameMutex);
+    }
+}
+
+void cameraTask(void*) {
+    ESP_LOGI(TAG, "Camera task started on Core %d", xPortGetCoreID());
+    while (true) {
+        camera_fb_t* frame = esp_camera_fb_get();
+        const bool copied = copyFrameToBuffer(frame);
+        if (frame != nullptr) {
+            esp_camera_fb_return(frame);
+        }
+        if (copied) {
+            swapFrameBuffers();
+        } else {
+            ESP_LOGW(TAG, "Camera frame dropped because it was missing or invalid.");
+        }
+        vTaskDelay(1);
+    }
+}
+
+CRGB rgb565ToCRGB(uint16_t pixel) {
+    const uint8_t r = (pixel >> 11) & 0x1F;
+    const uint8_t g = (pixel >> 5) & 0x3F;
+    const uint8_t b = pixel & 0x1F;
+    // Replicate the high bits so the brightest 565 value becomes 255.
+    return CRGB((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+}
+
+bool isDarkLine(bool horizontal, int position) {
+    const int length = horizontal ? IMG_WIDTH : IMG_HEIGHT;
+    int darkPixels = 0;
+    int samples = 0;
+    // Ignore the ends of each line, where perpendicular bars and corners may overlap.
+    for (int along = length / 8; along < length - length / 8; along += 2) {
+        const int index = horizontal ? position * IMG_WIDTH + along : along * IMG_WIDTH + position;
+        const CRGB color = rgb565ToCRGB(readBuffer[index]);
+        darkPixels += color.r <= BAR_DARK_LEVEL && color.g <= BAR_DARK_LEVEL && color.b <= BAR_DARK_LEVEL;
+        samples++;
+    }
+    return darkPixels * 100 >= samples * 95;
+}
+
+int detectBarCrop(bool horizontal) {
+    const int length = horizontal ? IMG_HEIGHT : IMG_WIDTH;
+    const int maxCrop = length / BAR_MAX_FRACTION;
+
+    for (int depth = 0; depth <= maxCrop; depth++) {
+        const bool firstDark = isDarkLine(horizontal, depth);
+        const bool lastDark = isDarkLine(horizontal, length - 1 - depth);
+        if (firstDark && lastDark) {
+            continue;
+        }
+        if (depth == 0) {
+            return 0;
+        }
+        if (firstDark || lastDark) {
+            return -1; // A bar pair must end together.
+        }
+        return depth >= BAR_MIN_THICKNESS ? depth : 0;
+    }
+    // A dark scene or an over-wide crop provides no reliable picture boundary.
+    return -1;
+}
+
+void updateBarCrop(BlackBars& bars, int candidate, const char* axis) {
+    if (candidate < 0 || candidate == bars.crop) {
+        bars.consecutiveFrames = 0;
+        return;
+    }
+    if (candidate != bars.candidate) {
+        bars.candidate = candidate;
+        bars.consecutiveFrames = 0;
+    }
+    if (++bars.consecutiveFrames == BAR_CONFIRM_FRAMES) {
+        bars.crop = candidate;
+        ESP_LOGI(TAG, "%s black bar crop: %d pixels per side", axis, bars.crop);
+    }
+}
+
+PictureBounds blackBarDetection() {
+    updateBarCrop(horizontalBars, detectBarCrop(true), "Horizontal");
+    updateBarCrop(verticalBars, detectBarCrop(false), "Vertical");
+    return {
+        verticalBars.crop,
+        horizontalBars.crop,
+        IMG_WIDTH - 1 - verticalBars.crop,
+        IMG_HEIGHT - 1 - horizontalBars.crop
+    };
+}
+
+int mapLedToPixel(uint16_t ledIndex, uint16_t ledCount, int pixelLength) {
+    // Each LED samples around the midpoint of its segment along this edge.
+    return ((2u * ledIndex + 1u) * pixelLength) / (2u * ledCount);
+}
+
+StartEdge nearestEdge(const PictureBounds& picture, int x, int y) {
+    const int distances[] = {
+        y - picture.top, picture.right - x, picture.bottom - y, x - picture.left
+    };
+    int nearest = 0;
+    for (int edge = 1; edge < 4; edge++) {
+        // A tie belongs to the first edge in clockwise order starting at the top.
+        if (distances[edge] < distances[nearest]) {
+            nearest = edge;
+        }
+    }
+    return static_cast<StartEdge>(nearest);
+}
+
+CRGB sampleAverageColor(const PictureBounds& picture, StartEdge edge, int center, int length) {
+    const bool horizontal = edge == StartEdge::top || edge == StartEdge::bottom;
+    const bool fromFarSide = edge == StartEdge::right || edge == StartEdge::bottom;
+    const int alongStart = horizontal ? picture.left : picture.top;
+    const int nearSide = horizontal ? picture.top : picture.left;
+    const int farSide = horizontal ? picture.bottom : picture.right;
+    const int tangentStep = center < length / 2 ? 1 : -1;
+
+    uint16_t rSum = 0;
+    uint16_t gSum = 0;
+    uint16_t bSum = 0;
+    uint8_t samples = 0;
+
+    for (int along = 0; along < EDGE_SAMPLES; along++) {
+        const int tangent = alongStart + center + along * tangentStep;
+        for (int depth = 0; depth < INWARD_SAMPLES; depth++) {
+            const int inward = fromFarSide ? farSide - depth : nearSide + depth;
+            const int x = horizontal ? tangent : inward;
+            const int y = horizontal ? inward : tangent;
+            if (nearestEdge(picture, x, y) != edge) {
+                continue;
+            }
+            const CRGB color = rgb565ToCRGB(readBuffer[y * IMG_WIDTH + x]);
+            rSum += color.r;
+            gSum += color.g;
+            bSum += color.b;
+            samples++;
+        }
     }
 
-    // Map:
-    // LED index 0                  -> pixel 0
-    // LED index totalCount - 1       -> pixel pixelLength - 1
-    //
-    // Other LEDs are distributed evenly between them.
-    uint32_t numerator = (uint32_t)ledIndex * (pixelLength - 1);
-
-    uint32_t denominator = totalCount - 1;
-
-    // Add half of the denominator to achieve rounding instead of always rounding down.
-    return (numerator + denominator / 2) / denominator;
+    if (samples == 0) {
+        return CRGB::Black;
+    }
+    return CRGB(rSum / samples, gSum / samples, bSum / samples);
 }
-CRGB sampleAverageColor(int baseX, int baseY, int inwardDx, int inwardDy, int tangentDx, int tangentDy) {
-	uint32_t rSum = 0;
-	uint32_t gSum = 0;
-	uint32_t bSum = 0;
-	uint8_t sampleCount = 0;
 
-	for (int j = 0; j < EDGE_SAMPLES; j++)
-	{
-		for (int k = 0; k < INWARD_SAMPLES; k++)
-		{
-			int sampleX = baseX + tangentDx * j + inwardDx * k;
-			int sampleY = baseY + tangentDy * j + inwardDy * k;
+void calculateEdgeColors(const PictureBounds& picture, StartEdge edge, uint16_t firstLed, bool clockwise) {
+    const bool horizontal = edge == StartEdge::top || edge == StartEdge::bottom;
+    const uint16_t count = horizontal ? defaultV.horizontalCount : defaultV.sideCount;
+    const int length = horizontal ? picture.right - picture.left + 1 : picture.bottom - picture.top + 1;
+    // Increasing image coordinates follow clockwise strip order on the top and right.
+    const bool increasingWithClockwise = edge == StartEdge::top || edge == StartEdge::right;
+    const bool reverse = clockwise != increasingWithClockwise;
 
-			if (sampleX < 0 || sampleX >= IMG_WIDTH || sampleY < 0 || sampleY >= IMG_HEIGHT)
-			{
-				continue; // avoid reading outside the frame buffer
-			}
-
-			int index = sampleY * IMG_WIDTH + sampleX;
-			uint16_t pixel565 = readBuffer[index];
-			CRGB color = rgb565ToCRGB(pixel565);
-			rSum += color.r;
-			gSum += color.g;
-			bSum += color.b;
-
-			sampleCount++;
-		}
-	}
-
-	if (sampleCount > 0)
-	{
-		return CRGB(rSum/sampleCount, gSum/sampleCount, bSum/sampleCount);
-	}
-	else
-	{
-		return CRGB::Black; // return black if no valid sample was collected
-	}
+    for (uint16_t i = 0; i < count; i++) {
+        const uint16_t ledIndex = firstLed + (reverse ? count - 1 - i : i);
+        const int center = mapLedToPixel(i, count, length);
+        leds[ledIndex] = sampleAverageColor(picture, edge, center, length);
+    }
 }
-CRGB rgb565ToCRGB(uint16_t pixel){
-    uint8_t r = ((pixel & 0xF800) >> 11) << 3;
-    uint8_t g = ((pixel & 0x07E0) >> 5) << 2;
-    uint8_t b = (pixel & 0x001F) << 3;
-    return CRGB(r, g, b);
-}
-void calculateRight(){
-		int baseX = IMG_WIDTH - 1;
-		int inwardDx = -1;
-		int inwardDy = 0;
-		int tangentDx = 0;
-		int ledIndex;
-		for (int i = 0; i < defaultV.sideCount; i++)
-	{
-		int baseY = mapLedToPixel(i, defaultV.sideCount, IMG_HEIGHT);
-		int tangentDy = 1;
 
-		if (baseY >= IMG_HEIGHT - 1)
-		{
-			tangentDy = -1;
-		}
-
-        if (defaultV.direction == StripDirection::clockwise){
-			ledIndex = rightStart + i;
-        }
-        else{
-			ledIndex = (rightStart + defaultV.sideCount - 1) - i;
-		}
-
-		leds[ledIndex] = sampleAverageColor(baseX, baseY, inwardDx, inwardDy, tangentDx, tangentDy);
-	}
-}
-void calculateTop(){
-	int baseY = 0;
-	int inwardDx = 0;
-	int inwardDy = 1;
-	int tangentDy = 0;
-	int ledIndex;
-	for (int i = 0; i < defaultV.horizontalCount; i++)
-	{
-		int baseX = mapLedToPixel(i, defaultV.horizontalCount, IMG_WIDTH);
-		int tangentDx = 1;
-
-		if (baseX >= IMG_WIDTH - 1)
-		{
-			tangentDx = -1;
-		}
-
-        if (defaultV.direction == StripDirection::clockwise){
-			ledIndex = topStart + i;
-        }
-        else{
-			ledIndex = (topStart + defaultV.horizontalCount - 1) - i;
-		}
-
-		leds[ledIndex] = sampleAverageColor(baseX, baseY, inwardDx, inwardDy, tangentDx, tangentDy);
-	}
-}
-void calculateLeft() {
-	int baseX = 0;
-	int inwardDx = 1;
-	int inwardDy = 0;
-	int tangentDx = 0;
-	int ledIndex;
-	for (int i = 0; i < defaultV.sideCount; i++)
-	{
-		int baseY = mapLedToPixel(i, defaultV.sideCount, IMG_HEIGHT);
-		int tangentDy = 1;
-
-		if (baseY >= IMG_HEIGHT - 1)
-		{
-			tangentDy = -1;
-		}
-
-        if (defaultV.direction == StripDirection::clockwise){
-			ledIndex = (leftStart + defaultV.sideCount - 1) - i;
-        }
-        else{
-			ledIndex = leftStart + i;
-		}
-
-		leds[ledIndex] = sampleAverageColor(baseX, baseY, inwardDx, inwardDy, tangentDx, tangentDy);
-	}
-}
-void calculateBottom() {
-	int baseY = IMG_HEIGHT - 1;
-	int inwardDx = 0;
-	int inwardDy = -1;
-	int tangentDy = 0;
-	int ledIndex;
-	for (int i = 0; i < defaultV.sideCount; i++)
-	{
-		int baseX = mapLedToPixel(i, defaultV.horizontalCount, IMG_WIDTH);
-		int tangentDx = 1;
-		
-		if (baseX >= IMG_WIDTH - 1)
-		{
-			tangentDx = -1;
-		}
-
-		if (defaultV.direction == StripDirection::clockwise){
-			ledIndex = (bottomStart + defaultV.horizontalCount - 1) - i;
-        }
-        else{
-			ledIndex = bottomStart + i;
-		}
-
-		leds[ledIndex] = sampleAverageColor(baseX, baseY, inwardDx, inwardDy, tangentDx, tangentDy);
-	}
-}
 void gammaCorrection(){
 	for (int i = 0; i < totalCount; i++)
 	{
@@ -632,8 +503,22 @@ void smoothTransition(){
 		previousLeds[i] = leds[i]; // Prepare for next loop
 	}
 }
-void whiteBalance(){
+void calculateLEDColors() {
+    const PictureBounds picture = blackBarDetection();
+    const bool clockwise = defaultV.direction == StripDirection::clockwise;
+    const int step = clockwise ? 1 : -1;
+    const int start = static_cast<int>(defaultV.startEdge);
+    uint16_t firstLed = 0;
 
+    for (int offset = 0; offset < 4; offset++) {
+        const auto edge = static_cast<StartEdge>((start + 4 + step * offset) % 4);
+        calculateEdgeColors(picture, edge, firstLed, clockwise);
+        const bool horizontal = edge == StartEdge::top || edge == StartEdge::bottom;
+        firstLed += horizontal ? defaultV.horizontalCount : defaultV.sideCount;
+    }
+
+    gammaCorrection();
+    smoothTransition();
 }
 
 void setup(){
@@ -641,6 +526,7 @@ void setup(){
 
 	esp_log_level_set(TAG, ESP_LOG_INFO);
 	ESP_LOGI(TAG, "System starting...");
+	initLedStrip();
 
 	while (frameMutex == nullptr)
 	{
@@ -668,11 +554,6 @@ void setup(){
 	}
 	ESP_LOGI(TAG, "Camera initialized successfully.");
 
-	initLedStrip();
-	FastLED.clear();
-	FastLED.show();
-	ESP_LOGI(TAG, "LED strip initialized and cleared.");
-
 	BaseType_t taskResult = pdFAIL;
 	while (taskResult != pdPASS)
 	{
@@ -685,39 +566,22 @@ void setup(){
 	}
 	ESP_LOGI(TAG, "Camera task created successfully.");
 
-	calculateEdgeDirection();
-	ESP_LOGI(TAG, "LED strip layout completed.");
-
 	ESP_LOGI(TAG, "Setup completed.");
 }
 
-void loop(){
-	if (newFrameReady)
-	{
-		if (frameMutex == nullptr)
-		{
-			delay(1);
-			return;
-		}
-		if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE)
-		{
-			if (newFrameReady && readBuffer != nullptr)
-			{
-				calculateLEDColors();
-
-				newFrameReady = false;
-				xSemaphoreGive(frameMutex);
-
-				FastLED.show();
-			}
-			else
-			{
-				xSemaphoreGive(frameMutex);
-			}
-		}
-	}
-	else
-	{
-		delay(1);
-	}
+void loop() {
+    bool processedFrame = false;
+    if (xSemaphoreTake(frameMutex, portMAX_DELAY) == pdTRUE) {
+        if (newFrameReady) {
+            calculateLEDColors();
+            newFrameReady = false;
+            processedFrame = true;
+        }
+        xSemaphoreGive(frameMutex);
+    }
+    if (processedFrame) {
+        FastLED.show();
+    } else {
+        delay(1);
+    }
 }
